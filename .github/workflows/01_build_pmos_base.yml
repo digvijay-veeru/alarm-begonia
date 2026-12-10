@@ -27,120 +27,112 @@ jobs:
             --no-install-recommends
 
       
+      
       - name: Download artifact
         env:
           GH_TOKEN: ${{ secrets.PMOS_READ_TOKEN }}
-          SOURCE_RUN: ${{ inputs.source_run }}
           SOURCE_REPO: criollojoel10/begonia-postmarketos-build
+          SOURCE_RUN: ${{ inputs.source_run }}
         shell: bash
         run: |
           set -euo pipefail
 
-          if [ -z "${GH_TOKEN:-}" ]; then
-            echo "ERROR: PMOS_READ_TOKEN secret is missing."
-            exit 1
-          fi
-
-          echo "Checking upstream build #${SOURCE_RUN}"
-
-          gh run list \
+          RUN_ID=$(gh run list \
             --repo "$SOURCE_REPO" \
             --limit 100 \
             --json databaseId,number,status,conclusion \
-            > upstream-runs.json
+            --jq --arg run "$SOURCE_RUN" \
+            '.[] | select((.number | tostring) == $run and .conclusion == "success") | .databaseId' \
+            | head -n 1)
 
-          RUN_ID=$(jq -r \
-            --arg run "$SOURCE_RUN" \
-            '[.[] | select(
-              (.number | tostring) == $run and
-              .status == "completed" and
-              .conclusion == "success"
-            )][0].databaseId // empty' \
-            upstream-runs.json)
+          test -n "$RUN_ID" || {
+            echo "No successful upstream run found."
+            exit 1
+          }
 
-          if [ -z "$RUN_ID" ]; then
-            echo "ERROR: No successful upstream run found."
+          echo "Upstream run ID: $RUN_ID"
+
+          gh api \
+            "/repos/$SOURCE_REPO/actions/runs/$RUN_ID/artifacts" \
+            > artifacts.json
+
+          echo "=== AVAILABLE ARTIFACTS ==="
+          jq -r '.artifacts[] | 
+            "Name: \(.name) | ID: \(.id) | Size: \(.size_in_bytes) | Expired: \(.expired)"' \
+            artifacts.json
+
+          ARTIFACT_ID=$(jq -r \
+            '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .id // empty' \
+            artifacts.json)
+
+          if [ -z "$ARTIFACT_ID" ]; then
+            echo "No unexpired artifacts exist in upstream run."
             exit 1
           fi
 
-          echo "Upstream database ID: $RUN_ID"
+          mkdir -p pmos-raw
 
-          gh run download "$RUN_ID" \
-            --repo "$SOURCE_REPO" \
-            --name pmos-begonia-console-cross-true \
-            --dir pmos-raw
+          gh api \
+            "/repos/$SOURCE_REPO/actions/artifacts/$ARTIFACT_ID/zip" \
+            > pmos-raw/artifact.zip
 
-          test -n "$(find pmos-raw -type f -print -quit)"
+          unzip -o pmos-raw/artifact.zip -d pmos-raw/extracted
 
-          cd pmos-raw
-          zip -r ../pmos.zip .
+          echo "=== DOWNLOADED CONTENT ==="
+          find pmos-raw/extracted -maxdepth 3 -type f -printf '%p %s bytes\n'
 
 
-      - name: Extract boot files
-        run: |
-          mkdir -p pmos out
-          unzip -o pmos.zip -d pmos/
-          EXDIR=$(find pmos -type d -name "export" | head -1)
-          [ -z "$EXDIR" ] && EXDIR="pmos"
-
-          cp "$EXDIR/boot.img" out/boot.img
-          [ -f "$EXDIR/vmlinuz" ] && cp "$EXDIR/vmlinuz" out/vmlinuz
-          for f in "$EXDIR/initramfs" "$EXDIR/initramfs.gz" "$EXDIR/initrd.img"; do
-            [ -f "$f" ] && cp "$f" out/initramfs && break
-          done
-          echo "=== out/ ==="; ls -lh out/
-
-      - name: Scan and extract filesystems
-        run: |
-          SYSIMG=$(find pmos -name "xiaomi-begonia.img" | head -1)
-          echo "System image: $(ls -lh $SYSIMG)"
-
-          # Convert sparse -> raw
-          file "$SYSIMG" | grep -q "sparse" && simg2img "$SYSIMG" system-raw.img || cp "$SYSIMG" system-raw.img
-          echo "Raw image: $(ls -lh system-raw.img)"
-
-          # Scan for ext4 partitions and extract modules/firmware
-          python3 scripts/scan-extract-fs.py system-raw.img out
-
-      - name: Verify content
+      
+      - name: Inspect downloaded artifact
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "=== Final artifact contents ==="
-          ls -lh out/
+          ROOT="pmos-raw/extracted"
 
-          echo "=== Required artifact validation ==="
+          test -d "$ROOT" || {
+            echo "Extraction directory missing."
+            exit 1
+          }
 
-          test -s out/boot.img
-          echo "PASS: boot.img"
+          echo "========== COMPLETE FILE TREE =========="
+          find "$ROOT" -type f -printf '%p | %s bytes\n' | sort
 
-          test -s out/modules.tar.gz
-          tar -tzf out/modules.tar.gz >/dev/null
-          echo "PASS: modules.tar.gz"
+          echo
+          echo "========== BOOT / KERNEL CANDIDATES =========="
+          find "$ROOT" -type f \( \
+            -iname 'boot.img' -o \
+            -iname 'vmlinuz*' -o \
+            -iname 'Image' -o \
+            -iname 'Image.gz' -o \
+            -iname 'initramfs*' -o \
+            -iname 'initrd*' -o \
+            -iname '*.dtb' \
+          \) -printf '%p | %s bytes\n' | sort
 
-          test -s out/firmware.tar.gz
-          tar -tzf out/firmware.tar.gz >/dev/null
-          echo "PASS: firmware.tar.gz"
+          echo
+          echo "========== FILESYSTEM IMAGE CANDIDATES =========="
+          find "$ROOT" -type f \( \
+            -iname '*.img' -o \
+            -iname '*.img.gz' -o \
+            -iname '*.simg' -o \
+            -iname '*.tar.gz' -o \
+            -iname '*.tar.zst' \
+          \) -printf '%p | %s bytes\n' | sort
 
-          echo "=== SHA256 ==="
-          sha256sum out/boot.img
-          sha256sum out/modules.tar.gz
-          sha256sum out/firmware.tar.gz
+          echo
+          echo "========== ARCHIVE CONTENTS =========="
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              *.tar.gz) echo "--- $f"; tar -tzf "$f" | head -40 ;;
+              *.tar.zst) echo "--- $f"; tar --zstd -tf "$f" | head -40 ;;
+            esac
+          done < <(find "$ROOT" -type f \( -name '*.tar.gz' -o -name '*.tar.zst' \) -print0)
 
-          if [ -f out/initramfs ]; then
-            echo "PASS: initramfs present"
-            ls -lh out/initramfs
-          else
-            echo "NOTICE: standalone initramfs not extracted"
-          fi
-
-          echo "ALL REQUIRED ARTIFACTS VALIDATED"
-
-
-      - name: Upload
+      - name: Preserve upstream artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pmos-base-begonia
-          path: out/
-          retention-days: 90
+          name: pmos-upstream-raw
+          path: pmos-raw/
+          retention-days: 7
+
