@@ -8,7 +8,7 @@ on:
         default: "25"
 
 env:
-  PAT: ${{ secrets.PMOS_PAT }}
+  SOURCE_REPO: criollojoel10/begonia-postmarketos-build
 
 jobs:
   fetch:
@@ -23,19 +23,58 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             android-sdk-libsparse-utils \
+            jq zip unzip file \
             --no-install-recommends
 
+      
       - name: Download artifact
+        env:
+          GH_TOKEN: ${{ secrets.PMOS_READ_TOKEN }}
+          SOURCE_RUN: ${{ inputs.source_run }}
+          SOURCE_REPO: criollojoel10/begonia-postmarketos-build
+        shell: bash
         run: |
-          echo "${{ env.PAT }}" | gh auth login --with-token 2>/dev/null || true
-          RUN_ID=$(gh run list --repo criollojoel10/begonia-postmarketos-build --limit 100 --json databaseId,number -q ".[] | select(.number == ${{ inputs.source_run }}) | .databaseId" | head -1)
-          [ -z "$RUN_ID" ] && RUN_ID="${{ inputs.source_run }}"
-          echo "Run ID: $RUN_ID"
+          set -euo pipefail
+
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "ERROR: PMOS_READ_TOKEN secret is missing."
+            exit 1
+          fi
+
+          echo "Checking upstream build #${SOURCE_RUN}"
+
+          gh run list \
+            --repo "$SOURCE_REPO" \
+            --limit 100 \
+            --json databaseId,number,status,conclusion \
+            > upstream-runs.json
+
+          RUN_ID=$(jq -r \
+            --arg run "$SOURCE_RUN" \
+            '[.[] | select(
+              (.number | tostring) == $run and
+              .status == "completed" and
+              .conclusion == "success"
+            )][0].databaseId // empty' \
+            upstream-runs.json)
+
+          if [ -z "$RUN_ID" ]; then
+            echo "ERROR: No successful upstream run found."
+            exit 1
+          fi
+
+          echo "Upstream database ID: $RUN_ID"
+
           gh run download "$RUN_ID" \
-            --repo criollojoel10/begonia-postmarketos-build \
+            --repo "$SOURCE_REPO" \
             --name pmos-begonia-console-cross-true \
-            --dir pmos-raw 2>&1
-          cd pmos-raw && zip -r ../pmos.zip . && cd ..
+            --dir pmos-raw
+
+          test -n "$(find pmos-raw -type f -print -quit)"
+
+          cd pmos-raw
+          zip -r ../pmos.zip .
+
 
       - name: Extract boot files
         run: |
@@ -64,25 +103,40 @@ jobs:
           python3 scripts/scan-extract-fs.py system-raw.img out
 
       - name: Verify content
+        shell: bash
         run: |
+          set -euo pipefail
+
           echo "=== Final artifact contents ==="
           ls -lh out/
-          echo ""
-          echo "boot.img SHA256: $(sha256sum out/boot.img | cut -d' ' -f1)"
-          echo ""
-          if [ -f out/modules.tar.gz ]; then
-            MOD_SIZE=$(ls -lh out/modules.tar.gz | awk '{print $5}')
-            MOD_COUNT=$(tar -tzf out/modules.tar.gz | wc -l)
-            echo "modules.tar.gz: $MOD_SIZE ($MOD_COUNT files)"
+
+          echo "=== Required artifact validation ==="
+
+          test -s out/boot.img
+          echo "PASS: boot.img"
+
+          test -s out/modules.tar.gz
+          tar -tzf out/modules.tar.gz >/dev/null
+          echo "PASS: modules.tar.gz"
+
+          test -s out/firmware.tar.gz
+          tar -tzf out/firmware.tar.gz >/dev/null
+          echo "PASS: firmware.tar.gz"
+
+          echo "=== SHA256 ==="
+          sha256sum out/boot.img
+          sha256sum out/modules.tar.gz
+          sha256sum out/firmware.tar.gz
+
+          if [ -f out/initramfs ]; then
+            echo "PASS: initramfs present"
+            ls -lh out/initramfs
           else
-            echo "❌ modules.tar.gz MISSING"
+            echo "NOTICE: standalone initramfs not extracted"
           fi
-          if [ -f out/firmware.tar.gz ]; then
-            echo "firmware.tar.gz: $(ls -lh out/firmware.tar.gz | awk '{print $5}')"
-          else
-            echo "❌ firmware.tar.gz MISSING"
-          fi
-          [ -f out/initramfs ] && echo "initramfs: $(ls -lh out/initramfs | awk '{print $5}')"
+
+          echo "ALL REQUIRED ARTIFACTS VALIDATED"
+
 
       - name: Upload
         uses: actions/upload-artifact@v4
